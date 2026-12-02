@@ -14,6 +14,7 @@
   逐交易日检查, 先到先卖(双线在买入日锁定, 与上证页复盘口径一致)
   波动率比值 = 基金日收益率std / 大盘日收益率std(纯波动对比, 不按相关系数加权)
 """
+from __future__ import annotations
 import sys, os, time, sqlite3, io, re, functools
 import numpy as np
 import pandas as pd
@@ -448,6 +449,18 @@ def _metrics_asof_cached(asof_date, ret_col):
     return fetcher.compute_metrics_asof(asof_date, cols={ret_col})
 
 
+def _maturity_cutoff_date(conn, asof_date, sse_df=None):
+    """核对基金成立满6个月所用的截至净值日（决策日前一交易日，与近3月净值窗口对齐）。"""
+    asof_ts = pd.Timestamp(asof_date)
+    if sse_df is not None and not sse_df.empty:
+        prior = sse_df.loc[sse_df["date"] < asof_ts, "date"]
+        return prior.max().strftime("%Y-%m-%d") if not prior.empty else None
+    row = conn.execute(
+        "SELECT MAX(date) FROM fund_nav_daily WHERE date < ?",
+        (asof_ts.strftime("%Y-%m-%d"),)).fetchone()
+    return row[0] if row and row[0] else None
+
+
 def find_champion_on_date(conn, asof_date, exclude_codes=None,
                           sse_df=None, min_corr=None,
                           ret_col="ret_3m", pick="top", min_vol_ratio=None,
@@ -499,11 +512,16 @@ def find_champion_on_date(conn, asof_date, exclude_codes=None,
     metrics = _metrics_asof_cached(asof_date, ret_col)
     if not metrics:
         return None, 0
+    age_cutoff = None
+    if maturity_dates is not None:
+        age_cutoff = _maturity_cutoff_date(conn, asof_date, sse_df)
+        if age_cutoff is None:
+            return None, 0
     candidates = {
         c: m[ret_col] for c, m in metrics.items()
         if m.get(ret_col) is not None
         and (not exclude_codes or c not in exclude_codes)
-        and (maturity_dates is None or (c in maturity_dates and maturity_dates[c] <= asof_date))
+        and (maturity_dates is None or (c in maturity_dates and maturity_dates[c] <= age_cutoff))
     }
     if not candidates:
         return None, 0
@@ -703,7 +721,7 @@ def run_backtest(window: int | None = None, pct: float = fetcher.QVIX_THR_PCT,
                  skip_rising_start_streaks: bool = True):
     """阈值默认取前一交易日前的滚动自然两年 90% 分位（含前一交易日）。
     window 可显式指定交易日数量以复现旧口径。minp_ratio 为窗口有效数据比例。
-    默认按买入信号日核对份额成立满6个自然月，未查到成立日的份额不参选。
+    默认按买入信号日前一交易日（最后可用净值日）核对份额成立满6个自然月，未查到成立日的份额不参选。
     skip_rising_start_streaks: 在 require_sse_down 启用时，连续触发的首个交易日
     若上证收涨，排除整个波段。首日收平时只排除当天。
 

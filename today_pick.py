@@ -167,12 +167,13 @@ def _gates(conn, sse, code, asof_s, aum, window):
     return None, beta, aum
 
 
-def _mature_codes(conn, codes, asof):
+def _mature_codes(conn, codes, need_date):
+    """按 T-1 最后可用净值日核对基金是否成立满 6 个自然月，与近 3 个月窗口对齐。"""
     dates = fetcher.fund_maturity_dates(conn)
     if any(code not in dates for code in codes):
         raise IncompleteNavError("基金成立日期尚未同步完整，已停止本次选基。")
-    asof_s = pd.Timestamp(asof).strftime("%Y-%m-%d")
-    return {code for code in codes if dates[code] <= asof_s}
+    cutoff_s = pd.Timestamp(need_date).strftime("%Y-%m-%d")
+    return {code for code in codes if dates[code] <= cutoff_s}
 
 
 def _require_complete_nav(conn, trading_dates, need_date, codes):
@@ -240,7 +241,7 @@ def scan(asof) -> dict:
                    if c not in exclude and fetcher.is_c_class(n)
                    and not fetcher.is_overseas_equity(types[c])
                    and not fetcher.is_bond(types[c]))
-    mature = _mature_codes(conn, codes, asof)
+    mature = _mature_codes(conn, codes, need_date)
     out["excluded_young"] = len(codes) - len(mature)
     eligible = _require_complete_nav(conn, sse["date"], need_date, sorted(mature))
     if thr is None or pd.isna(thr):
@@ -313,8 +314,14 @@ def probe(asof, codes, res: dict = None) -> list:
     sse = sse.sort_values("date").reset_index(drop=True)
 
     asof_s = pd.Timestamp(asof).strftime("%Y-%m-%d")
+    need_date = (res or {}).get("need_date")
+    if need_date is not None:
+        age_cutoff = pd.Timestamp(need_date).strftime("%Y-%m-%d")
+    else:
+        age_cutoff = B._maturity_cutoff_date(conn, asof_s, sse)
     maturity_dates = fetcher.fund_maturity_dates(conn)
-    mature = {code for code, date in maturity_dates.items() if date <= asof_s}
+    mature = ({code for code, date in maturity_dates.items() if date <= age_cutoff}
+              if age_cutoff is not None else set())
     cand = (res or {}).get("cand")
     ranks = (res or {}).get("ranks")
     if cand is None:

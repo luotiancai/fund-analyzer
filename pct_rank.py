@@ -97,9 +97,11 @@ def compute(run_id: int, dry_run: bool = False):
         asof = t["买入日"]
         restricted = restricted_codes_on(asof)
         metrics = fetcher.compute_metrics_asof(asof, cols={"ret_3m"})
+        age_cutoff = B._maturity_cutoff_date(conn, asof, sse) if maturity_dates is not None else None
         cand = {c for c, m in metrics.items()
                 if m.get("ret_3m") is not None and c not in exclude and c not in restricted
-                and (maturity_dates is None or (c in maturity_dates and maturity_dates[c] <= asof))}
+                and (maturity_dates is None
+                     or (age_cutoff is not None and c in maturity_dates and maturity_dates[c] <= age_cutoff))}
         if all_c:
             buy_nav_codes = {r[0] for r in conn.execute(
                 "SELECT code FROM fund_nav_daily WHERE date=? AND nav>0", (asof,))}

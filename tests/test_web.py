@@ -386,8 +386,17 @@ class CalculationTests(unittest.TestCase):
         self.assertNotIn("000003", {r["code"] for r in result["rows"]})
 
     def test_age_filter_uses_inception_before_checking_nav_and_keeps_errors_for_mature_funds(self):
+        from fund_rules import fund_maturity_date
         asof = today().isoformat()
-        boundary = pd.Timestamp(asof) - pd.DateOffset(months=6)
+        with contextlib.closing(sqlite3.connect(PATH / FILES["nav"])) as c:
+            last_nav_s = c.execute(
+                "SELECT MAX(date) FROM fund_nav_daily WHERE code='000002' AND date<?",
+                (asof,)).fetchone()[0]
+        last_nav = pd.Timestamp(last_nav_s)
+        mature_inception = last_nav - pd.DateOffset(months=6)
+        young_inception = mature_inception + pd.Timedelta(days=1)
+        while fund_maturity_date(young_inception.strftime("%Y-%m-%d")) <= last_nav_s:
+            young_inception += pd.Timedelta(days=1)
         for kind in ("young", "mature", "unknown"):
             with self.subTest(kind=kind):
                 path = ROOT / "snapshots" / ("age-" + kind)
@@ -398,7 +407,7 @@ class CalculationTests(unittest.TestCase):
                     if kind == "unknown":
                         c.execute("DELETE FROM fund_inception WHERE code='000003'")
                     else:
-                        inception = boundary + pd.Timedelta(days=1 if kind == "young" else 0)
+                        inception = young_inception if kind == "young" else mature_inception
                         c.execute("UPDATE fund_inception SET inception_date=? WHERE code='000003'",
                                   (inception.strftime("%Y-%m-%d"),))
                     c.commit()
@@ -423,6 +432,43 @@ class CalculationTests(unittest.TestCase):
                     self.assertFalse(output.exists())
                     self.assertIn("成立日期尚未同步" if kind == "unknown" else f"缺少 {gap} 的净值",
                                   process.stderr)
+
+    def test_maturity_boundary_aligns_with_last_nav_date_not_decision_date(self):
+        path = ROOT / "snapshots" / "age-t1-boundary"
+        path.mkdir()
+        for filename in FILES.values():
+            shutil.copyfile(PATH / filename, path / filename)
+        with contextlib.closing(sqlite3.connect(path / FILES["nav"])) as c:
+            dates = [r[0] for r in c.execute(
+                "SELECT date FROM fund_nav_daily WHERE code='000002' ORDER BY date")]
+        # Pick a decision day with day <= 27 so maturity_date == asof > need_date cleanly.
+        idx = next(i for i in range(len(dates) - 1, 10, -1) if int(dates[i][8:10]) <= 27)
+        asof = dates[idx]
+        need_date = pd.Timestamp(dates[idx - 1])
+        inception = (pd.Timestamp(asof) - pd.DateOffset(months=6)).strftime("%Y-%m-%d")
+        anchor = (need_date - pd.DateOffset(months=3)).strftime("%Y-%m-%d")
+        with contextlib.closing(sqlite3.connect(path / FILES["rank"])) as c:
+            c.execute("UPDATE fund_inception SET inception_date=? WHERE code='000003'", (inception,))
+            c.commit()
+        with contextlib.closing(sqlite3.connect(path / FILES["nav"])) as c:
+            # Missing anchor day (like a fund still in its 3-month closed period on T-1-3m)
+            # must not block pick when the fund is not yet 6 months old as of T-1.
+            c.execute("DELETE FROM fund_nav_daily WHERE code='000003' AND date<=?", (anchor,))
+            c.commit()
+        request, output = ROOT / "age-t1-pick.json", ROOT / "age-t1-pick-out.json"
+        write_json(request, dict(snapshot=str(path), operation="pick", args={"asof": asof}))
+        subprocess.run([sys.executable, "web_tasks.py", str(request), str(output)],
+                       check=True, capture_output=True, text=True, timeout=15,
+                       cwd=Path(__file__).resolve().parents[1])
+        result = json.loads(output.read_text())
+        self.assertNotIn("000003", {r["code"] for r in result["rows"]})
+        write_json(request, dict(snapshot=str(path), operation="probe",
+                                 args={"asof": asof, "codes": ["000003"]}))
+        subprocess.run([sys.executable, "web_tasks.py", str(request), str(output)],
+                       check=True, capture_output=True, text=True, timeout=15,
+                       cwd=Path(__file__).resolve().parents[1])
+        row = json.loads(output.read_text())["rows"][0]
+        self.assertEqual(row["why"], "成立未满6个月，暂不参与选基")
 
     def test_pick_only_checks_eligible_c_class_funds(self):
         for name, fund_type in (("测试混合A", "混合型"), ("测试债券C", "债券型"),

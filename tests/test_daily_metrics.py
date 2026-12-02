@@ -194,9 +194,9 @@ class DailyMetricsTests(unittest.TestCase):
                 nav.loc[jump_pos, "daily_ret_pct"] = 10
                 fetcher._write_nav_rows(c, code, nav)
             c.executemany("INSERT INTO fund_inception VALUES (?,?,?,?)", [
-                ("000004", "2023-09-02", "fixture", time.time()),
-                ("000005", "2023-09-01", "fixture", time.time()),
-                ("000006", "2023-09-01", "fixture", time.time())])
+                ("000004", "2023-09-01", "fixture", time.time()),
+                ("000005", "2023-08-29", "fixture", time.time()),
+                ("000006", "2023-08-29", "fixture", time.time())])
             with patch.object(B, "_metrics_asof_cached", return_value=returns):
                 selected, _ = B.find_champion_on_date(
                     c, asof, pick="bottom", maturity_dates=fetcher.fund_maturity_dates(c))
@@ -211,8 +211,8 @@ class DailyMetricsTests(unittest.TestCase):
         trades = json.dumps([{"买入日": asof, "恐慌阈值": 20, "费后收益": 0}])
         with contextlib.closing(fetcher._conn()) as c:
             c.executemany("INSERT INTO fund_inception VALUES (?,?,?,?)", [
-                ("000001", "2023-09-01", "fixture", time.time()),
-                ("000002", "2023-09-02", "fixture", time.time())])
+                ("000001", "2023-08-29", "fixture", time.time()),
+                ("000002", "2023-09-01", "fixture", time.time())])
             run_id = c.execute("INSERT INTO strategy_runs(label,params,trades) VALUES (?,?,?)",
                                ("fixture", params, trades)).lastrowid
             with patch.object(pct_rank.B, "get_conn", return_value=c), \
