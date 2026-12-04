@@ -119,6 +119,72 @@ class QvixTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "日期.*不一致"):
                 web_qvix.calculate(self.path, self.now())
 
+    def _op_line(self, code, bid, last, ask, strike, flag, expiry="2026-12-23"):
+        fields = [""] * 51
+        fields[1], fields[2], fields[3] = f"{bid:.4f}", f"{last:.4f}", f"{ask:.4f}"
+        fields[7] = f"{strike:.4f}"
+        fields[43] = flag
+        fields[46] = expiry
+        return f'var hq_str_CON_OP_{code}="{",".join(fields)}";'
+
+    def _so_line(self, code, strike, flag):
+        fields = [""] * 17
+        fields[13] = f"{strike:.4f}"
+        fields[16] = flag
+        return f'var hq_str_CON_SO_{code}="{",".join(fields)}";'
+
+    def test_fetch_chains_skips_con_so_when_con_op_static_fields_present(self):
+        listing = (
+            'var hq_str_OP_UP_5100502612="CON_OP_1001,CON_OP_1002";'
+            'var hq_str_OP_DOWN_5100502612="CON_OP_1003";'
+        )
+        quotes = "\n".join([
+            self._op_line("1001", 0.12, 0.125, 0.13, 2.80, "M"),
+            self._op_line("1002", 0.11, 0.115, 0.12, 2.751, "A"),
+            self._op_line("1003", 0.04, 0.05, 0.06, 2.80, "M"),
+        ])
+        with patch.object(qvix_core, "_get", side_effect=[listing, quotes]) as get:
+            chains, expiries = qvix_core.fetch_chains_with_expiry(["202612"])
+        self.assertEqual(get.call_count, 2)
+        self.assertEqual(expiries, {"202612": "2026-12-23"})
+        self.assertEqual(chains["202612"], [
+            {"kind": "C", "strike": 2.8, "bid": 0.12, "mid": 0.125},
+            {"kind": "P", "strike": 2.8, "bid": 0.04, "mid": 0.05},
+        ])
+
+    def test_fetch_chains_falls_back_to_con_so_when_con_op_static_fields_missing(self):
+        listing = (
+            'var hq_str_OP_UP_5100502612="CON_OP_1001,CON_OP_1002";'
+            'var hq_str_OP_DOWN_5100502612="CON_OP_1003";'
+        )
+        broken_quotes = "\n".join([
+            self._op_line("1001", 0.12, 0.125, 0.13, 0.0, ""),
+            self._op_line("1002", 0.11, 0.115, 0.12, 0.0, ""),
+            self._op_line("1003", 0.04, 0.05, 0.06, 0.0, ""),
+        ])
+        static_rows = "\n".join([
+            self._so_line("1001", 2.80, "M"),
+            self._so_line("1002", 2.751, "A"),
+            self._so_line("1003", 2.80, "M"),
+        ])
+        with patch.object(qvix_core, "_get", side_effect=[listing, broken_quotes, static_rows]) as get:
+            chains, expiries = qvix_core.fetch_chains_with_expiry(["202612"])
+        self.assertEqual(get.call_count, 3)
+        self.assertIn("CON_SO_1001", get.call_args_list[2].args[0])
+        self.assertEqual(expiries, {"202612": "2026-12-23"})
+        self.assertEqual(chains["202612"], [
+            {"kind": "C", "strike": 2.8, "bid": 0.12, "mid": 0.125},
+            {"kind": "P", "strike": 2.8, "bid": 0.04, "mid": 0.05},
+        ])
+
+        incomplete_static = "\n".join([
+            self._so_line("1001", 2.80, "M"),
+            self._so_line("1002", 2.751, "A"),
+        ])
+        with patch.object(qvix_core, "_get", side_effect=[listing, broken_quotes, incomplete_static]):
+            chains, _ = qvix_core.fetch_chains_with_expiry(["202612"])
+        self.assertEqual(chains, {})
+
 
 class RunnerTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):

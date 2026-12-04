@@ -45,6 +45,7 @@ _HQ = "https://hq.sinajs.cn/list="
 # 行情行里的到期日字段(第47个)长这样 "2026-10-28"。卡个正则, 免得新浪哪天
 # 挪了字段顺序之后, 把别的东西当成日期收进来。
 _DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_FLAG_RE = re.compile(r"[A-Z]")
 _SHIBOR_JSON = "https://cdn.jin10.com/data_center/reports/il_1.json"
 
 SHIBOR_TENOR_DAYS = [("O/N", 1), ("1W", 7), ("2W", 14), ("1M", 30),
@@ -359,12 +360,36 @@ def _contract_codes_multi(months):
     return out
 
 
+def _fetch_contract_static(codes):
+    """从新浪风险指标接口(CON_SO_)补齐合约静态字段 → {代码: (行权价, 调整标志)}。
+
+    2026-12-04 午间起 CON_OP_ 丢过全部合约的静态字段(行权价归 0、简称与 M/A
+    标志为空), 但买卖价和到期日仍正常, 同域名的 CON_SO_ 也完整保留了行权价
+    (parts[13])和调整标志(parts[16])。仅在 CON_OP_ 缺这些字段时按需调用,
+    平时零额外请求。"""
+    text = _get(_HQ + ",".join("CON_SO_" + c for c in codes))
+    out = {}
+    for m in re.finditer(r'CON_SO_(\d+)="([^"]*)"', text):
+        parts = m.group(2).split(",")
+        if len(parts) <= 16:
+            continue
+        flag = parts[16].strip()
+        try:
+            strike = float(parts[13])
+        except ValueError:
+            continue
+        if math.isfinite(strike) and strike > 0 and _FLAG_RE.fullmatch(flag):
+            out[m.group(1)] = (strike, flag)
+    return out
+
+
 def fetch_chains_with_expiry(months):
     """一次请求拿多个月的全部实时报价 →
     ({月份: [{"kind","strike","bid","mid"}…]}, {月份: 到期日"YYYY-MM-DD"})。
 
     连同上面的清单接口, 一次现算对外只发 **2 个**请求, 且只打 hq.sinajs.cn
-    这**一个**域名。行情行格式:
+    这**一个**域名(仅在 CON_OP_ 丢静态字段时按需多发 1 次 CON_SO_ 补齐)。
+    行情行格式:
       var hq_str_CON_OP_<code>="买量,买价,最新价,卖价,卖量,持仓,涨幅,行权价,…"
     第 47 个字段(parts[46])就是到期日, 所以到期日跟报价是同一次请求拿回来
     的, 不再单独问 stock.finance.sina.com.cn 的 getRemainderDay —— 那个接口
@@ -389,8 +414,7 @@ def fetch_chains_with_expiry(months):
     meta = {c: (k, ms) for ms, lst in codes_by_month.items() for c, k in lst}
     text = _get(_HQ + ",".join("CON_OP_" + c for c in meta))
 
-    got = {ms: [] for ms in codes_by_month}
-    seen = {ms: 0 for ms in codes_by_month}   # 收到的行数, 含被过滤的 A 合约
+    parsed = {}
     expiries = {}
     for m in re.finditer(r'CON_OP_(\d+)="([^"]*)"', text):
         code, parts = m.group(1), m.group(2).split(",")
@@ -402,12 +426,36 @@ def fetch_chains_with_expiry(months):
             strike = float(parts[7])
         except ValueError:
             continue
-        seen[ms] += 1
+        if not all(math.isfinite(x) for x in (bid, last, ask, strike)):
+            continue
         if len(parts) > 46 and _DATE_RE.fullmatch(parts[46].strip()):
             expiries[ms] = parts[46].strip()
+        has_flag = len(parts) > 43
+        flag = parts[43].strip() if has_flag else ""
+        parsed[code] = (kind, ms, bid, last, ask, strike, flag, has_flag)
+
+    need_static = [c for c, (_, _, _, _, _, strike, flag, has_flag) in parsed.items()
+                   if strike <= 0 or (has_flag and not _FLAG_RE.fullmatch(flag))]
+    fallback = _fetch_contract_static(need_static) if need_static else {}
+
+    got = {ms: [] for ms in codes_by_month}
+    seen = {ms: 0 for ms in codes_by_month}   # 收到的行数, 含被过滤的 A 合约
+    for code, (kind, ms, bid, last, ask, strike, flag, has_flag) in parsed.items():
+        if strike <= 0 or (has_flag and not _FLAG_RE.fullmatch(flag)):
+            fb = fallback.get(code)
+            if fb is None:
+                continue
+            if strike <= 0:
+                strike = fb[0]
+            if not _FLAG_RE.fullmatch(flag):
+                flag = fb[1]
+                has_flag = True
+        if strike <= 0:
+            continue
+        seen[ms] += 1
         # 字段不足44个时视同 M 放行: 宁可退回旧行为, 也不要因为新浪改了字段
         # 数就把整月合约全滤光、天天算不出来。
-        if len(parts) > 43 and parts[43].strip() != "M":
+        if has_flag and flag != "M":
             continue
         mid = (bid + ask) / 2 if bid > 0 and ask > 0 else last
         got[ms].append({"kind": kind, "strike": strike,
