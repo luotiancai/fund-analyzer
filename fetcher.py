@@ -2035,7 +2035,7 @@ QVIX_THR_YEARS, QVIX_THR_COVERAGE, QVIX_THR_PCT = 2, 0.97, 0.90
 
 def qvix_rolling_thresholds(history: pd.DataFrame, trading_days, *, before=False,
                             pct=QVIX_THR_PCT, minp_ratio=QVIX_THR_COVERAGE) -> pd.Series:
-    """取截至当日或前一交易日的滚动自然两年分位，缺失覆盖按交易日历计算。"""
+    """取截至当日或前一交易日的滚动自然两年分位，起点取回推当日或之前最近交易日。"""
     result = np.full(len(history), np.nan)
     if history.empty:
         return pd.Series(result, index=history.index)
@@ -2050,9 +2050,9 @@ def qvix_rolling_thresholds(history: pd.DataFrame, trading_days, *, before=False
         if end < 0:
             continue
         cutoff = calendar[end] - offset
-        if cutoff < first_available:
+        start = calendar.searchsorted(cutoff, side="right") - 1
+        if start < 0 or calendar[start] < first_available:
             continue
-        start = calendar.searchsorted(cutoff, side="left")
         window = closes[start:end + 1]
         valid = window[np.isfinite(window)]
         if len(valid) and len(valid) >= int(len(window) * minp_ratio):

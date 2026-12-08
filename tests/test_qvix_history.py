@@ -76,3 +76,17 @@ class QvixHistoryTests(unittest.TestCase):
         self.assertTrue(pd.isna(fetcher.qvix_rolling_thresholds(history, days).iloc[0]))
         incomplete = history.drop(history.index[300:340])
         self.assertTrue(pd.isna(fetcher.qvix_rolling_thresholds(incomplete, days).iloc[-1]))
+
+    def test_calendar_year_threshold_anchors_non_trading_cutoff_to_prior_session(self):
+        days = pd.bdate_range("2024-11-28", "2026-12-03")
+        history = pd.DataFrame({"date": days, "qvix": 10.0})
+        # 2026-11-30 - 2y = 2024-11-30 (Sat) -> anchor must be 2024-11-29 (Fri),
+        # matching the <= cutoff anchor rule used by fund return windows.
+        history.loc[history["date"] == "2024-11-29", "qvix"] = 88.0
+        thr = fetcher.qvix_rolling_thresholds(history, days, pct=1)
+        by_date = dict(zip(history["date"].dt.strftime("%Y-%m-%d"), thr))
+        self.assertEqual(by_date["2026-11-30"], 88.0)
+        self.assertEqual(by_date["2026-12-01"], 88.0)
+        self.assertEqual(by_date["2026-12-02"], 10.0)
+        # Before the anchor exists in history (2026-11-27 -> 2024-11-27 < 2024-11-28), stay NaN.
+        self.assertTrue(pd.isna(by_date["2026-11-27"]))
