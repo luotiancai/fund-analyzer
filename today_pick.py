@@ -63,6 +63,8 @@ def _std_params():
 
 STD = _std_params()
 MAX_PICKS = 2
+MAX_TOLERATED_INCOMPLETE_FUNDS = 5
+MAX_TOLERATED_GAP_DAYS = 5
 
 
 class IncompleteNavError(ValueError):
@@ -176,8 +178,12 @@ def _mature_codes(conn, codes, need_date):
     return {code for code in codes if dates[code] <= cutoff_s}
 
 
-def _require_complete_nav(conn, trading_dates, need_date, codes):
-    """按 T-1 对齐校验, 避免缺净值的基金把整个检查窗口往前挪。"""
+def _require_complete_nav(conn, trading_dates, need_date, codes, names=None):
+    """按 T-1 对齐校验近3个月净值完整性。
+
+    少量基金缺少少量交易日净值时，不阻塞选基：跳过这些基金并返回缺失明细供页面展示；
+    若缺失基金数或单只缺失天数超过上限，仍抛出 IncompleteNavError 停止本次选基。
+    """
     start_limit = need_date - fetcher.PERIOD_OFFSETS["3m"]
     anchor = trading_dates[trading_dates <= start_limit].max()
     if pd.isna(anchor):
@@ -185,17 +191,30 @@ def _require_complete_nav(conn, trading_dates, need_date, codes):
     required = set(trading_dates[trading_dates.between(anchor, need_date)].dt.strftime("%Y-%m-%d"))
     start_s, end_s = anchor.date().isoformat(), need_date.date().isoformat()
     eligible = set()
+    incomplete = []
     for code in codes:
-        # 进入此处的基金已成立满6个月，窗口不足也属于缺失，不能再静默跳过。
+        # 进入此处的基金已成立满6个月，窗口不足也属于缺失，不能静默跳过。
         available = {row["date"] for row in conn.execute(
             "SELECT date FROM fund_nav_daily WHERE code=? AND date BETWEEN ? AND ? AND nav IS NOT NULL",
             (code, start_s, end_s))}
-        gaps = required - available
+        gaps = sorted(required - available)
         if gaps:
-            raise IncompleteNavError(
-                f"基金近3个月净值不完整，缺少 {min(gaps)} 的净值，已停止本次选基。")
-        eligible.add(code)
-    return eligible
+            incomplete.append({
+                "code": code,
+                "name": (names or {}).get(code, code),
+                "missing_dates": gaps,
+            })
+        else:
+            eligible.add(code)
+    if incomplete and (
+        len(incomplete) > MAX_TOLERATED_INCOMPLETE_FUNDS
+        or any(len(item["missing_dates"]) > MAX_TOLERATED_GAP_DAYS for item in incomplete)
+    ):
+        worst = max(incomplete, key=lambda item: (len(item["missing_dates"]), item["code"]))
+        raise IncompleteNavError(
+            f"基金近3个月净值不完整（共 {len(incomplete)} 只，如 {worst['code']} {worst['name']} "
+            f"缺少 {worst['missing_dates'][0]} 等 {len(worst['missing_dates'])} 个交易日），已停止本次选基。")
+    return eligible, incomplete
 
 
 def scan(asof) -> dict:
@@ -231,7 +250,7 @@ def scan(asof) -> dict:
            "nav_max": nav_max, "sse_max": sse_max, "behind": behind,
            "need_date": need_date, "missing": missing,
            "std": STD, "rows": [], "too_deep": 0, "selections": [], "chosen": None,
-           "min_age_months": MIN_FUND_AGE_MONTHS,
+           "min_age_months": MIN_FUND_AGE_MONTHS, "incomplete_nav": [],
            "fund_line": None, "sse_line": None, "names": names}
     if need_date is None or missing:
         return out
@@ -243,7 +262,8 @@ def scan(asof) -> dict:
                    and not fetcher.is_bond(types[c]))
     mature = _mature_codes(conn, codes, need_date)
     out["excluded_young"] = len(codes) - len(mature)
-    eligible = _require_complete_nav(conn, sse["date"], need_date, sorted(mature))
+    eligible, incomplete = _require_complete_nav(conn, sse["date"], need_date, sorted(mature), names)
+    out["incomplete_nav"] = incomplete
     if thr is None or pd.isna(thr):
         return out
 
@@ -336,6 +356,8 @@ def probe(asof, codes, res: dict = None) -> list:
 
     selected_rows = {row["code"]: row for row in (res or {}).get("rows", [])
                      if row.get("selection_rank")}
+    incomplete_map = {item["code"]: item["missing_dates"]
+                      for item in (res or {}).get("incomplete_nav", [])}
     codes = [c.strip() for c in codes if c and c.strip()]
     aum_codes = [code for code in codes if fetcher.is_c_class(names.get(code))]
     aums = fetcher.funds_aum_asof(aum_codes, asof_s,
@@ -356,6 +378,11 @@ def probe(asof, codes, res: dict = None) -> list:
         if code in maturity_dates and code not in mature:
             out.append(_row(code, names.get(code, code), None, None, aums.get(code),
                             "成立未满6个月，暂不参与选基", "", None, None, None))
+            continue
+        if code in incomplete_map:
+            missing_s = "、".join(incomplete_map[code])
+            out.append(_row(code, names.get(code, code), None, None, aums.get(code),
+                            f"近3个月净值缺少 {missing_s}，已跳过不参与本次选基", "", None, None, None))
             continue
         r3 = cand.get(code)
         if r3 is None:

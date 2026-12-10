@@ -291,13 +291,13 @@ class CalculationTests(unittest.TestCase):
         self.assertIn("数据尚未同步", process.stderr)
         self.assertFalse(output.exists())
 
-    def test_pick_stops_for_missing_nav_at_end_or_inside_window(self):
+    def test_pick_reports_small_missing_nav_and_stops_for_large_gaps(self):
         from web_cache import prepared_result
         import web_sync
 
         asof = today().isoformat()
         cases = [(kind, offset) for kind in ("negative", "positive")
-                 for offset in (0, 20)] + [("no-return", 0), ("no-history", 0)]
+                 for offset in (0, 20)] + [("too-many-days", 0), ("no-return", 0), ("no-history", 0)]
         for kind, offset in cases:
             with self.subTest(kind=kind, offset=offset):
                 label = f"{kind}-{offset}"
@@ -321,6 +321,14 @@ class CalculationTests(unittest.TestCase):
                         c.execute("DELETE FROM fund_nav_daily WHERE code=? AND date NOT IN "
                                   "(SELECT date FROM fund_nav_daily WHERE code=? ORDER BY date LIMIT 19)",
                                   (code, code))
+                    elif kind == "too-many-days":
+                        # Exceed MAX_TOLERATED_GAP_DAYS (5) with 6 missing days.
+                        gaps = [r[0] for r in c.execute(
+                            "SELECT date FROM fund_nav_daily WHERE code=? "
+                            "ORDER BY date DESC LIMIT 6 OFFSET 5", (code,))]
+                        gap = min(gaps)
+                        c.executemany("DELETE FROM fund_nav_daily WHERE code=? AND date=?",
+                                      [(code, d) for d in gaps])
                     else:
                         c.execute("DELETE FROM fund_nav_daily WHERE code=? AND date=?", (code, gap))
                     c.commit()
@@ -339,16 +347,75 @@ class CalculationTests(unittest.TestCase):
                 process = subprocess.run([sys.executable, "web_tasks.py", str(request), str(output)],
                                          capture_output=True, text=True, timeout=15,
                                          cwd=Path(__file__).resolve().parents[1])
-                self.assertNotEqual(process.returncode, 0)
-                error = process.stderr.strip().splitlines()[-1]
-                self.assertIn("基金近3个月净值不完整", error)
-                if kind not in ("no-history", "no-return"):
-                    self.assertIn(f"缺少 {gap} 的净值", error)
-                self.assertNotIn(code, error)
-                self.assertFalse(output.exists())
-                self.assertIsNone(prepared_result(path, version, "pick", {"asof": asof}))
-                self.assertIsNone(prepared_result(path, version, "probe",
-                                                  {"asof": asof, "codes": [code]}))
+                if kind in ("negative", "positive"):
+                    self.assertEqual(process.returncode, 0, process.stderr)
+                    if operation == "prepare":
+                        result = prepared_result(path, version, "pick", {"asof": asof})
+                        probe_res = prepared_result(path, version, "probe",
+                                                    {"asof": asof, "codes": [code]})
+                    else:
+                        result = json.loads(output.read_text())
+                        probe_req = ROOT / f"partial-nav-{label}-probe.json"
+                        probe_out = ROOT / f"partial-nav-{label}-probe-out.json"
+                        write_json(probe_req, dict(snapshot=str(path), code_version=version,
+                                                   operation="probe",
+                                                   args={"asof": asof, "codes": [code]}))
+                        subprocess.run([sys.executable, "web_tasks.py", str(probe_req), str(probe_out)],
+                                       check=True, capture_output=True, text=True, timeout=15,
+                                       cwd=Path(__file__).resolve().parents[1])
+                        probe_res = json.loads(probe_out.read_text())
+                    self.assertEqual(result["chosen"], "000002")
+                    self.assertNotIn(code, {r["code"] for r in result["rows"]})
+                    self.assertEqual(result["incomplete_nav"], [
+                        {"code": code, "name": "测试1混合C", "missing_dates": [gap]}])
+                    self.assertIn(f"近3个月净值缺少 {gap}", probe_res["rows"][0]["why"])
+                    self.assertIsNone(probe_res["rows"][0]["rank"])
+                else:
+                    self.assertNotEqual(process.returncode, 0)
+                    error = process.stderr.strip().splitlines()[-1]
+                    self.assertIn("基金近3个月净值不完整", error)
+                    if kind == "too-many-days":
+                        self.assertIn(f"缺少 {gap}", error)
+                    self.assertFalse(output.exists())
+                    self.assertIsNone(prepared_result(path, version, "pick", {"asof": asof}))
+                    self.assertIsNone(prepared_result(path, version, "probe",
+                                                      {"asof": asof, "codes": [code]}))
+
+    def test_pick_stops_when_too_many_funds_have_missing_nav(self):
+        path = ROOT / "snapshots" / "many-incomplete-funds"
+        path.mkdir()
+        for filename in FILES.values():
+            shutil.copyfile(PATH / filename, path / filename)
+        with contextlib.closing(sqlite3.connect(":memory:")) as c:
+            for name, filename in FILES.items():
+                c.execute(f"ATTACH DATABASE ? AS {name}", (str(path / filename),))
+            rows = c.execute(
+                "SELECT date, nav, daily_ret_pct, acc_nav FROM fund_nav_daily "
+                "WHERE code='000003' ORDER BY date").fetchall()
+            gap = rows[-10][0]
+            funds = json.loads(c.execute("SELECT data FROM fund_list").fetchone()[0])
+            for i in range(6):
+                code = f"{200000 + i:06d}"
+                funds.append(dict(code=code, name=f"缺数测试{i}C", type="混合型",
+                                  nav=rows[-1][1], nav_date=rows[-1][0],
+                                  ret_1m=1, ret_3m=1, ret_6m=1, ret_1y=1))
+                c.executemany(
+                    "INSERT INTO fund_nav_daily VALUES (?,?,?,?,?)",
+                    [(code, d, n, r, a) for d, n, r, a in rows if d != gap])
+                c.execute("INSERT INTO fund_nav_meta VALUES (?,?,?)", (code, time.time(), rows[-1][0]))
+                c.execute("INSERT INTO fund_inception VALUES (?,?,?,?)",
+                          (code, rows[0][0], "fixture", time.time()))
+            c.execute("UPDATE fund_list SET data=? WHERE id=1", (json.dumps(funds),))
+            c.commit()
+        request, output = ROOT / "many-gap-req.json", ROOT / "many-gap-out.json"
+        write_json(request, dict(snapshot=str(path), operation="pick",
+                                 args={"asof": today().isoformat()}))
+        process = subprocess.run([sys.executable, "web_tasks.py", str(request), str(output)],
+                                 capture_output=True, text=True, timeout=15,
+                                 cwd=Path(__file__).resolve().parents[1])
+        self.assertNotEqual(process.returncode, 0)
+        self.assertIn("共 6 只", process.stderr)
+        self.assertFalse(output.exists())
 
     def test_short_history_does_not_block_or_enter_pick_ranking(self):
         path = ROOT / "snapshots" / "short-nav"
@@ -397,7 +464,7 @@ class CalculationTests(unittest.TestCase):
         young_inception = mature_inception + pd.Timedelta(days=1)
         while fund_maturity_date(young_inception.strftime("%Y-%m-%d")) <= last_nav_s:
             young_inception += pd.Timedelta(days=1)
-        for kind in ("young", "mature", "unknown"):
+        for kind in ("young", "mature-small", "mature-large", "unknown"):
             with self.subTest(kind=kind):
                 path = ROOT / "snapshots" / ("age-" + kind)
                 path.mkdir()
@@ -412,25 +479,34 @@ class CalculationTests(unittest.TestCase):
                                   (inception.strftime("%Y-%m-%d"),))
                     c.commit()
                 with contextlib.closing(sqlite3.connect(path / FILES["nav"])) as c:
-                    gap = c.execute("SELECT date FROM fund_nav_daily WHERE code='000003' "
-                                    "ORDER BY date DESC LIMIT 1 OFFSET 20").fetchone()[0]
-                    c.execute("DELETE FROM fund_nav_daily WHERE code='000003' AND date=?", (gap,))
+                    n_del = 6 if kind == "mature-large" else 1
+                    gaps = [r[0] for r in c.execute(
+                        "SELECT date FROM fund_nav_daily WHERE code='000003' "
+                        "ORDER BY date DESC LIMIT ? OFFSET 20", (n_del,))]
+                    gap = min(gaps)
+                    c.executemany("DELETE FROM fund_nav_daily WHERE code='000003' AND date=?",
+                                  [(d,) for d in gaps])
                     c.commit()
                 request, output = ROOT / f"age-{kind}.json", ROOT / f"age-{kind}-out.json"
                 write_json(request, dict(snapshot=str(path), operation="pick", args={"asof": asof}))
                 process = subprocess.run([sys.executable, "web_tasks.py", str(request), str(output)],
                                          capture_output=True, text=True, timeout=15,
                                          cwd=Path(__file__).resolve().parents[1])
-                if kind == "young":
+                if kind in ("young", "mature-small"):
                     self.assertEqual(process.returncode, 0, process.stderr)
                     result = json.loads(output.read_text())
                     self.assertEqual(result["chosen"], "000002")
                     self.assertEqual(result["min_age_months"], 6)
                     self.assertNotIn("000003", {r["code"] for r in result["rows"]})
+                    if kind == "young":
+                        self.assertEqual(result["incomplete_nav"], [])
+                    else:
+                        self.assertEqual(result["incomplete_nav"], [
+                            {"code": "000003", "name": "测试1混合C", "missing_dates": [gap]}])
                 else:
                     self.assertNotEqual(process.returncode, 0)
                     self.assertFalse(output.exists())
-                    self.assertIn("成立日期尚未同步" if kind == "unknown" else f"缺少 {gap} 的净值",
+                    self.assertIn("成立日期尚未同步" if kind == "unknown" else f"缺少 {gap}",
                                   process.stderr)
 
     def test_maturity_boundary_aligns_with_last_nav_date_not_decision_date(self):

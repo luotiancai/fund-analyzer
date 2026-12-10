@@ -100,6 +100,12 @@ const pickColumns = [
 ];
 function renderPick(result) {
   let html = notice(`本次净值截止日为 ${result.need_date}，净值库最新日期为 ${result.nav_max}。`);
+  if (result.incomplete_nav && result.incomplete_nav.length) {
+    const items = result.incomplete_nav.map(f =>
+      `${codeLink(f.code)} ${esc(f.name)}（缺 ${esc(f.missing_dates.join('、'))}）`
+    ).join('；');
+    html += `<div class="notice warn" role="status">有 ${result.incomplete_nav.length} 只基金近3个月净值缺少少量日期，已跳过不参与本次选基：${items}</div>`;
+  }
   const s = result.std;
   html += `<p class="muted">近3月跌幅前两名 · 跌幅 ≤ ${num(s.max_drop,0)}% · 波动率比值 ≥ ${s.min_vol_ratio} · C类自身规模 ≥ ${s.min_aum} 亿${s.max_aum?'，上限 '+s.max_aum+' 亿':''}。${result.too_deep} 只跌幅超过上限。</p>`;
   if (result.asof === result.qdate && result.thr != null) {
